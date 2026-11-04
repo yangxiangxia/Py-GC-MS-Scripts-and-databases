@@ -38,7 +38,7 @@ export NIST_FILES="/path/to/nist-main.MSP;/path/to/nist-replicates.MSP"
 
 For library preparation, see [Exporting the NIST Mass Spectral Library to MSP Format](NIST_to_MSP.md).
 
-The example dataset contains 20 Py-GC-MS chromatograms in CDF format and is available on [Zenodo](https://zenodo.org/records/23718826). Download `Example_PyGCMS_data.zip`, extract it, and set `CDF_DIR_OVERRIDE` to the extracted `example_cdf/` folder. The archive contains `Sample_001.cdf` through `Sample_020.cdf` and a README. This subset is provided for workflow demonstration and does not contain the complete dataset used for the manuscript case study.
+The example dataset contains 30 Py-GC-MS chromatograms in CDF format and is available on [Zenodo](https://doi.org/10.5281/zenodo.23941748). Download `Example_PyGCMS_data.zip`, extract it, and set `CDF_DIR_OVERRIDE` to the extracted `example_cdf/` folder. The archive contains `Sample_001.cdf` through `Sample_030.cdf` and a README. This subset is provided for workflow demonstration and does not contain the complete dataset used for the manuscript case study.
 
 For this example, use internal-standard-guided blockwise alignment so that the retention times required for internal-standard RT correction are extracted:
 

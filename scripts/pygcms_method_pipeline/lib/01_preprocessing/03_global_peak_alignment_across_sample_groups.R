@@ -1,8 +1,8 @@
 # =============================================================================
 # Purpose: Correct group retention times and consolidate features across groups.
 # Associated manuscript:
-# "A reproducible workflow for high-throughput pyrolysis gas
-# chromatography–mass spectrometry analysis of soil organic matter".
+# "An integrated workflow for pyrolysis–gas chromatography–mass
+# spectrometry analysis of soil organic matter".
 # Usage, inputs, outputs, and parameters: see README.md.
 # =============================================================================
 
@@ -158,7 +158,7 @@ select_global_sample_columns <- function(table) {
 
 # Preserve legacy GF numbering by building ordinary eRah-derived clusters first,
 # then attaching or retaining singleton-derived block features in a second pass.
-stable_two_pass_global_clusters <- function(metadata, thresholds) {
+stable_two_pass_global_clusters <- function(metadata, thresholds, residual_sec = numeric()) {
   thresholds <- normalize_singleton_thresholds(thresholds)
   x <- as.data.frame(metadata, stringsAsFactors = FALSE, check.names = FALSE)
   required <- c(
@@ -228,6 +228,31 @@ stable_two_pass_global_clusters <- function(metadata, thresholds) {
     )
     length(clusters)
   }
+  # Avoid a greedy attachment if a different aligned feature from the
+  # competing block is both closer and more similar. Never use singleton
+  # rows to displace the first-pass anchors.
+  dominated <- function(left, right) {
+    ref <- match(left, x$block_feature_id)
+    j <- match(right, x$block_feature_id)
+    if (!legacy_origin[ref] || !legacy_origin[j]) return(FALSE)
+    gap <- abs(x$corrected_tmean[ref] - x$corrected_tmean[j])
+    # When both candidates fall inside the fitted median residual,
+    # prefer clearer spectral evidence with greater sample support.
+    uncertainty <- min(thresholds$max_rt_diff_sec,
+        max(c(0, residual_sec[as.character(x$rt_block[c(ref,j)])]), na.rm=TRUE)) / 60
+    dist <- abs(x$corrected_tmean - x$corrected_tmean[ref])
+    other <- which(legacy_origin & x$rt_block == x$rt_block[j] &
+      seq_len(nrow(x)) != j & (dist < gap | (gap <= uncertainty & dist <= uncertainty)) &
+      abs(x$BaseMz - x$BaseMz[ref]) <= thresholds$base_mz_tol)
+    if (!length(other)) return(FALSE)
+    score <- spectral_cosine(x$Spectra[ref], x$Spectra[j])
+    competitors <- vapply(other, function(k) spectral_cosine(x$Spectra[ref], x$Spectra[k]), numeric(1))
+    any(is.finite(competitors) & competitors >= thresholds$min_spectral_cosine &
+        ((dist[other] < gap & competitors > score) |
+         (dist[other] <= uncertainty & gap <= uncertainty &
+          x$FoundIn[other] > x$FoundIn[j] & competitors > score + thresholds$ambiguity_margin)),
+        na.rm=TRUE)
+  }
   candidate_rows <- function(row) {
     out <- list()
     if (!length(clusters)) return(data.frame())
@@ -242,6 +267,9 @@ stable_two_pass_global_clusters <- function(metadata, thresholds) {
           !is.finite(base_diff) || base_diff > thresholds$base_mz_tol) next
       cosine <- spectral_cosine(as.character(row$Spectra), cl$Spectra)
       if (!is.finite(cosine) || cosine < thresholds$min_spectral_cosine) next
+      if (isTRUE(as.logical(thresholds$rt_competition)) &&
+          (dominated(cl$representative_block_feature_id, row$block_feature_id) ||
+           dominated(row$block_feature_id, cl$representative_block_feature_id))) next
       proposed <- c(cl$block_feature_ids, as.character(row$block_feature_id))
       rt_span <- cluster_span(proposed, "corrected_tmean", 60)
       base_span <- cluster_span(proposed, "BaseMz", 1)
@@ -1015,11 +1043,13 @@ run_global_peak_alignment_across_sample_groups <- function(config = list(), with
   global_cluster_result <- stable_two_pass_global_clusters(
     metadata,
     list(
+      rt_competition = tolower(trimws(Sys.getenv("WITHIN_RT_MODE", "auto"))) == "auto",
       max_rt_diff_sec = max_rt_diff_sec,
       min_spectral_cosine = min_spectral_cosine,
       base_mz_tol = base_mz_tol,
       ambiguity_margin = as.numeric(Sys.getenv("ALIGNID0_AMBIGUITY_MARGIN", unset = "0.01"))
-    )
+    ),
+    residual_sec = setNames(rt_correction_table$median_abs_residual_sec, rt_correction_table$rt_block)
   )
   clusters <- global_cluster_result$clusters
   assignments <- split(

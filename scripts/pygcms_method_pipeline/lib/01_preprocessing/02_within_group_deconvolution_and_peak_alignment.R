@@ -1,8 +1,8 @@
 # =============================================================================
 # Purpose: Deconvolve chromatograms and align cleaned peaks within sample groups.
 # Associated manuscript:
-# "A reproducible workflow for high-throughput pyrolysis gas
-# chromatography–mass spectrometry analysis of soil organic matter".
+# "An integrated workflow for pyrolysis–gas chromatography–mass
+# spectrometry analysis of soil organic matter".
 # Usage, inputs, outputs, and parameters: see README.md.
 # =============================================================================
 
@@ -272,7 +272,7 @@ run_within_group_deconvolution_and_peak_alignment <- function(config = list(), g
   
   # Unified post-alignment feature consolidation. This replaces the former two-step
   # cross-sample split merge + shoulder/residual consolidation in the main workflow.
-  # Final tested rule within each RT block:
+  # Legacy upper bounds. Active RT modes add a group-specific window and reject sample overlap.
   #   RT diff <= 60 s, spectral cosine >= 0.90, BaseMz diff <= 1.
   # Within each final feature, sample-wise areas are summed, heights are taken as
   # maxima, and tmean is recalculated as an area-weighted mean.
@@ -674,7 +674,11 @@ run_within_group_deconvolution_and_peak_alignment <- function(config = list(), g
     parent
   }
   
-  consolidate_post_alignment_features <- function(aligned_height, aligned_area, block_name) {
+  consolidate_post_alignment_features <- function(aligned_height, aligned_area, block_name, rt) {
+    if (rt$mode != "off") {
+      final_feature_merge_rt_sec <- min(final_feature_merge_rt_sec, rt$window)
+      final_feature_group_rt_span_sec <- min(final_feature_group_rt_span_sec, rt$window)
+    }
     if (!post_alignment_feature_consolidation || nrow(aligned_height) < 2) {
       return(list(
         height = aligned_height,
@@ -763,7 +767,7 @@ run_within_group_deconvolution_and_peak_alignment <- function(config = list(), g
           n_samples_either_present = n_either,
           sample_presence_jaccard = jaccard,
           merge_type = merge_type,
-          auto_merge = TRUE,
+          auto_merge = rt$mode == "off" || n_both == 0,
           stringsAsFactors = FALSE
         )
       }
@@ -809,6 +813,7 @@ run_within_group_deconvolution_and_peak_alignment <- function(config = list(), g
         find_parent(parent, fid) %in% c(root1, root2)
       }, logical(1))]
       proposed_idx <- match(proposed_members, feature_ids)
+      if (rt$mode != "off" && !rt_merge_allowed(present, proposed_idx)) next
       rt_span_sec <- (max(height$tmean[proposed_idx], na.rm = TRUE) -
                         min(height$tmean[proposed_idx], na.rm = TRUE)) * 60
       base_mz_span <- max(height$BaseMz_tmp[proposed_idx], na.rm = TRUE) -
@@ -1021,6 +1026,19 @@ run_within_group_deconvolution_and_peak_alignment <- function(config = list(), g
       "."
     )
     
+    # The saved deconvolution stays on the original grid. Only the working
+    # experiment and within-group matching tables use the transformed axis.
+    mode <- tolower(trimws(Sys.getenv("WITHIN_RT_MODE", "auto")))
+    if (mode == "auto") {
+      suggested <- as.numeric(block_row$recommended_max_time_dist_sec)
+      if (length(suggested) == 1L && is.finite(suggested) && suggested > 0)
+        max_time_dist <- min(max_time_dist, suggested)
+    }
+    rt <- within_rt_prepare(exp_dec_for_alignment@Data@FactorList, cdf_files,
+                            mz_min:mz_max, max_time_dist, min_spectra_cor, mode)
+    exp_dec_for_alignment@Data@FactorList <- rt$fl
+    max_time_dist <- rt$window
+    message("Within-group RT: ", rt$method, ", window: ", round(rt$window, 3), " s")
     al_params <- setAlPar(
       min.spectra.cor = min_spectra_cor,
       max.time.dist = max_time_dist,
@@ -1030,6 +1048,12 @@ run_within_group_deconvolution_and_peak_alignment <- function(config = list(), g
     # For these RT-drift blocks we expect moderate block sizes, so do not pass
     # blocks.size. eRah can fail when blocks.size exceeds the number of samples.
     exp_align_raw <- alignComp(exp_dec_for_alignment, alParameters = al_params)
+    trial <- rt_compare_windows(rt, exp_dec_for_alignment, exp_align_raw,
+                                min_spectra_cor, mz_min:mz_max)
+    rt <- trial$rt
+    exp_align_raw <- trial$aligned
+    max_time_dist <- rt$window
+    message("Selected matching window: ", round(max_time_dist, 3), " s")
     save(exp_align_raw,
          file = file.path(block_dir, paste0("exp_align_raw_before_feature_consolidation_", block_name, ".rda")))
   
@@ -1049,7 +1073,7 @@ run_within_group_deconvolution_and_peak_alignment <- function(config = list(), g
     aligned_height_raw <- aligned_height
     aligned_area_raw <- aligned_area
     
-    feature_consolidation_qc <- consolidate_post_alignment_features(aligned_height, aligned_area, block_name)
+    feature_consolidation_qc <- consolidate_post_alignment_features(aligned_height, aligned_area, block_name, rt)
     aligned_height <- feature_consolidation_qc$height
     aligned_area <- feature_consolidation_qc$area
     n_removed_by_feature_consolidation <- nrow(aligned_height_raw) - nrow(aligned_height)
@@ -1070,13 +1094,18 @@ run_within_group_deconvolution_and_peak_alignment <- function(config = list(), g
 
     singleton_input <- extract_alignid0_from_experiment(exp_align_raw, block_name)
     if (alignid0_rescue_enabled) {
+      block_thresholds <- singleton_thresholds
+      if (rt$mode != "off")
+        block_thresholds$max_rt_diff_sec <- min(block_thresholds$max_rt_diff_sec, rt$window)
       singleton_repair <- merge_singletons_within_block(
         aligned_height = aligned_height,
         aligned_area = aligned_area,
         singletons = singleton_input,
         block_name = block_name,
-        thresholds = singleton_thresholds
+        thresholds = block_thresholds
       )
+      singleton_repair <- within_rt_finish(rt, exp_align_raw@Data@FactorList,
+        feature_consolidation_qc$group_audit, singleton_repair, block_name, block_dir)
       aligned_height <- singleton_repair$height
       aligned_area <- singleton_repair$area
     } else {
@@ -1145,6 +1174,8 @@ run_within_group_deconvolution_and_peak_alignment <- function(config = list(), g
       rt_block = block_name,
       n_samples = length(cdf_files),
       max_time_dist_sec = max_time_dist,
+      within_rt_method = rt$method,
+      restored_scan_times = rt$restored,
       n_deconvolved_peaks = nrow(dec_peaks),
       n_removed_split_peaks = sum(split_qc$summary$n_removed_pre_alignment),
       area_fraction_filter = area_fraction_filter,

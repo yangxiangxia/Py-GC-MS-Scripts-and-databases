@@ -2,8 +2,8 @@
 # =============================================================================
 # Purpose: Orchestrate sample grouping and within- and across-group alignment.
 # Associated manuscript:
-# "A reproducible workflow for high-throughput pyrolysis gas
-# chromatography–mass spectrometry analysis of soil organic matter".
+# "An integrated workflow for pyrolysis–gas chromatography–mass
+# spectrometry analysis of soil organic matter".
 # Usage, inputs, outputs, and parameters: see README.md.
 # =============================================================================
 
@@ -23,6 +23,8 @@ pipeline_dir <- resolve_pipeline_dir()
 module_paths <- file.path(pipeline_dir, c(
   "01_internal_standard_guided_sample_grouping.R",
   "06_alignid0_singleton_merge_core.R",
+  "within_rt.R",
+  "tail_review.R",
   "02_within_group_deconvolution_and_peak_alignment.R",
   "03_global_peak_alignment_across_sample_groups.R"
 ))
@@ -47,4 +49,5 @@ grouping <- run_internal_standard_guided_sample_grouping(config)
 within_group <- run_within_group_deconvolution_and_peak_alignment(config, grouping)
 
 global_alignment <- run_global_peak_alignment_across_sample_groups(config, within_group)
+run_tail_review(config$out_dir)
 invisible(global_alignment)

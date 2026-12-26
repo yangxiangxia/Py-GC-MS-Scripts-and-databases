@@ -1,8 +1,8 @@
 # =============================================================================
 # Purpose: Group CDF samples using internal-standard retention-time variation.
 # Associated manuscript:
-# "A reproducible workflow for high-throughput pyrolysis gas
-# chromatography–mass spectrometry analysis of soil organic matter".
+# "An integrated workflow for pyrolysis–gas chromatography–mass
+# spectrometry analysis of soil organic matter".
 # Usage, inputs, outputs, and parameters: see README.md.
 # =============================================================================
 
@@ -42,100 +42,12 @@ select_alignment_mode <- function(requested_mode, n_samples, threshold) {
   if (as.integer(n_samples) <= threshold) "single" else "blockwise"
 }
 
-write_single_block_preblock <- function(preblock_dir, cdf_files, align_time_dist_sec) {
-  dir.create(preblock_dir, recursive = TRUE, showWarnings = FALSE)
-  cdf_files <- sort(normalizePath(cdf_files, winslash = "/", mustWork = TRUE))
-  sample_names <- tools::file_path_sans_ext(basename(cdf_files))
-  block_name <- "block1"
-
-  summary_path <- file.path(preblock_dir, "auto_block_summary.csv")
-  rt_path <- file.path(preblock_dir, "auto_block_raw_internal_standard_rt_by_sample.csv")
-  sample_path <- file.path(preblock_dir, paste0("auto_block_sample_list_", block_name, ".csv"))
-
-  write.csv(data.frame(
-    rt_block = block_name,
-    n_samples = length(cdf_files),
-    max_internal_standard_range_sec = 0,
-    recommended_max_time_dist_sec = as.numeric(align_time_dist_sec),
-    stringsAsFactors = FALSE
-  ), summary_path, row.names = FALSE)
-
-  write.csv(data.frame(
-    sample = sample_names,
-    cdf_file = cdf_files,
-    rt_block = block_name,
-    stringsAsFactors = FALSE
-  ), rt_path, row.names = FALSE)
-
-  write.csv(data.frame(
-    sample = sample_names,
-    cdf_file = cdf_files,
-    stringsAsFactors = FALSE
-  ), sample_path, row.names = FALSE)
-
-  invisible(list(summary = summary_path, retention_times = rt_path, samples = sample_path))
-}
-
-
-build_internal_standard_sample_groups <- function() {
+# The single-group route needs the same measured internal standards for RI mapping.
+measure_internal_standards <- function(cdf_files) {
   suppressPackageStartupMessages({
     library(ncdf4)
     library(dplyr)
-    library(ggplot2)
   })
-  
-  # =============================================================================
-  # Pre-analysis RT-drift block assignment for GC-MS CDF samples
-  #
-  # Purpose:
-  #   Before formal eRah processing, extract internal-standard EIC apex RTs from
-  #   raw CDF files, then split samples into blocks that minimize within-block
-  #   internal-standard RT distance. Each block can then be processed separately
-  #   with a smaller max.time.dist to reduce alignment false positives.
-  #
-  # Internal standards used here:
-  #   N-Tetracosane-d50: m/z 66, expected RT ~50.7 min
-  #   Chrysene-d12:     m/z 240, expected RT ~52.7 min
-  #
-  # Main environment variables:
-  #   N_SUBSET=50 or all
-  #   MIN_BLOCK_SIZE=8
-  #   MAX_BLOCK_SIZE=20
-  #   TARGET_MAX_TIME_DIST=30
-  #   CDF_DIR=/path/to/gcms_cdf_data
-  #   COPY_BLOCK_FILES=true   # true copies CDF files; false creates symlinks
-  # =============================================================================
-  
-  cdf_dir <- Sys.getenv(
-    "CDF_DIR",
-    unset = file.path(Sys.getenv("PROJECT_DIR", unset = getwd()), "data", "raw")
-  )
-  out_dir <- Sys.getenv(
-    "PREBLOCK_DIR",
-    unset = file.path(getwd(), "cdf_qc", "pre_alignment_blocks")
-  )
-  dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
-  block_folder_root <- file.path(out_dir, "block_folders")
-  dir.create(block_folder_root, recursive = TRUE, showWarnings = FALSE)
-  
-  all_files <- sort(list.files(cdf_dir, pattern = "\\.cdf$", full.names = TRUE))
-  if (length(all_files) == 0) stop("No CDF files found in: ", cdf_dir)
-  
-  n_subset_env <- Sys.getenv("N_SUBSET", unset = "all")
-  n_subset <- if (tolower(n_subset_env) == "all") length(all_files) else as.integer(n_subset_env)
-  if (is.na(n_subset) || n_subset < 1) n_subset <- length(all_files)
-  n_subset <- min(n_subset, length(all_files))
-  subset_idx <- unique(round(seq(1, length(all_files), length.out = n_subset)))
-  cdf_files <- all_files[subset_idx]
-  
-  min_block_size <- as.integer(Sys.getenv("MIN_BLOCK_SIZE", unset = "8"))
-  max_block_size <- as.integer(Sys.getenv("MAX_BLOCK_SIZE", unset = "20"))
-  target_max_time_dist <- as.numeric(Sys.getenv("TARGET_MAX_TIME_DIST", unset = "30"))
-  copy_block_files <- tolower(Sys.getenv("COPY_BLOCK_FILES", unset = "true")) %in% c("1", "true", "yes")
-  if (is.na(min_block_size) || min_block_size < 2) min_block_size <- 8
-  if (is.na(max_block_size) || max_block_size < min_block_size) max_block_size <- max(min_block_size, 20)
-  if (is.na(target_max_time_dist) || target_max_time_dist <= 0) target_max_time_dist <- 30
-  
   moving_average <- function(x, n = 5) {
     y <- stats::filter(x, rep(1 / n, n), sides = 2)
     y[is.na(y)] <- x[is.na(y)]
@@ -218,6 +130,109 @@ build_internal_standard_sample_groups <- function() {
     }))
   }
   
+  extract_internal_standard_rts(cdf_files) %>%
+    mutate(
+      c24_drift_sec = (.data$c24_rt - median(.data$c24_rt, na.rm = TRUE)) * 60,
+      chrysene_drift_sec = (.data$chrysene_rt - median(.data$chrysene_rt, na.rm = TRUE)) * 60,
+      mean_drift_sec = rowMeans(cbind(.data$c24_drift_sec, .data$chrysene_drift_sec), na.rm = TRUE)
+    )
+}
+
+write_single_block_preblock <- function(preblock_dir, cdf_files, align_time_dist_sec) {
+  dir.create(preblock_dir, recursive = TRUE, showWarnings = FALSE)
+  cdf_files <- sort(normalizePath(cdf_files, winslash = "/", mustWork = TRUE))
+  sample_names <- tools::file_path_sans_ext(basename(cdf_files))
+  block_name <- "block1"
+
+  summary_path <- file.path(preblock_dir, "auto_block_summary.csv")
+  rt_path <- file.path(preblock_dir, "auto_block_raw_internal_standard_rt_by_sample.csv")
+  sample_path <- file.path(preblock_dir, paste0("auto_block_sample_list_", block_name, ".csv"))
+
+  measured <- measure_internal_standards(cdf_files)
+  measured$rt_block <- block_name
+  stopifnot(identical(measured$sample, sample_names))
+  span_sec <- function(x) {
+    if (sum(is.finite(x)) < 2) return(NA_real_)
+    60 * diff(range(x, finite = TRUE))
+  }
+  write.csv(data.frame(
+    rt_block = block_name,
+    n_samples = length(cdf_files),
+    max_internal_standard_range_sec = max(span_sec(measured$c24_rt), span_sec(measured$chrysene_rt)),
+    recommended_max_time_dist_sec = as.numeric(align_time_dist_sec),
+    stringsAsFactors = FALSE
+  ), summary_path, row.names = FALSE)
+  write.csv(measured, rt_path, row.names = FALSE)
+
+  write.csv(data.frame(
+    sample = sample_names,
+    cdf_file = cdf_files,
+    stringsAsFactors = FALSE
+  ), sample_path, row.names = FALSE)
+
+  invisible(list(summary = summary_path, retention_times = rt_path, samples = sample_path))
+}
+
+
+build_internal_standard_sample_groups <- function() {
+  suppressPackageStartupMessages({
+    library(ncdf4)
+    library(dplyr)
+    library(ggplot2)
+  })
+  
+  # =============================================================================
+  # Pre-analysis RT-drift block assignment for GC-MS CDF samples
+  #
+  # Purpose:
+  #   Before formal eRah processing, extract internal-standard EIC apex RTs from
+  #   raw CDF files, then split samples into blocks that minimize within-block
+  #   internal-standard RT distance. Each block can then be processed separately
+  #   with a smaller max.time.dist to reduce alignment false positives.
+  #
+  # Internal standards used here:
+  #   N-Tetracosane-d50: m/z 66, expected RT ~50.7 min
+  #   Chrysene-d12:     m/z 240, expected RT ~52.7 min
+  #
+  # Main environment variables:
+  #   N_SUBSET=50 or all
+  #   MIN_BLOCK_SIZE=8
+  #   MAX_BLOCK_SIZE=20
+  #   TARGET_MAX_TIME_DIST=30
+  #   CDF_DIR=/path/to/gcms_cdf_data
+  #   COPY_BLOCK_FILES=true   # true copies CDF files; false creates symlinks
+  # =============================================================================
+  
+  cdf_dir <- Sys.getenv(
+    "CDF_DIR",
+    unset = file.path(Sys.getenv("PROJECT_DIR", unset = getwd()), "data", "raw")
+  )
+  out_dir <- Sys.getenv(
+    "PREBLOCK_DIR",
+    unset = file.path(getwd(), "cdf_qc", "pre_alignment_blocks")
+  )
+  dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+  block_folder_root <- file.path(out_dir, "block_folders")
+  dir.create(block_folder_root, recursive = TRUE, showWarnings = FALSE)
+  
+  all_files <- sort(list.files(cdf_dir, pattern = "\\.cdf$", full.names = TRUE))
+  if (length(all_files) == 0) stop("No CDF files found in: ", cdf_dir)
+  
+  n_subset_env <- Sys.getenv("N_SUBSET", unset = "all")
+  n_subset <- if (tolower(n_subset_env) == "all") length(all_files) else as.integer(n_subset_env)
+  if (is.na(n_subset) || n_subset < 1) n_subset <- length(all_files)
+  n_subset <- min(n_subset, length(all_files))
+  subset_idx <- unique(round(seq(1, length(all_files), length.out = n_subset)))
+  cdf_files <- all_files[subset_idx]
+  
+  min_block_size <- as.integer(Sys.getenv("MIN_BLOCK_SIZE", unset = "8"))
+  max_block_size <- as.integer(Sys.getenv("MAX_BLOCK_SIZE", unset = "20"))
+  target_max_time_dist <- as.numeric(Sys.getenv("TARGET_MAX_TIME_DIST", unset = "30"))
+  copy_block_files <- tolower(Sys.getenv("COPY_BLOCK_FILES", unset = "true")) %in% c("1", "true", "yes")
+  if (is.na(min_block_size) || min_block_size < 2) min_block_size <- 8
+  if (is.na(max_block_size) || max_block_size < min_block_size) max_block_size <- max(min_block_size, 20)
+  if (is.na(target_max_time_dist) || target_max_time_dist <= 0) target_max_time_dist <- 30
+  
   block_cost <- function(df, i, j) {
     x <- df[i:j, , drop = FALSE]
     max(
@@ -279,13 +294,8 @@ build_internal_standard_sample_groups <- function() {
     list(blocks = blocks, objective = dp_max[n + 1], total_cost = dp_sum[n + 1])
   }
   
-  rt_df <- extract_internal_standard_rts(cdf_files) %>%
-    mutate(
-      c24_drift_sec = (.data$c24_rt - median(.data$c24_rt, na.rm = TRUE)) * 60,
-      chrysene_drift_sec = (.data$chrysene_rt - median(.data$chrysene_rt, na.rm = TRUE)) * 60,
-      mean_drift_sec = rowMeans(cbind(.data$c24_drift_sec, .data$chrysene_drift_sec), na.rm = TRUE)
-    )
-  
+  rt_df <- measure_internal_standards(cdf_files)
+
   complete <- rt_df %>%
     filter(is.finite(.data$c24_drift_sec), is.finite(.data$chrysene_drift_sec))
   

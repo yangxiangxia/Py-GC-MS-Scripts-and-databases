@@ -2,8 +2,8 @@
 # =============================================================================
 # Purpose: Continue the matching dataset context across pipeline stages.
 # Associated manuscript:
-# "A reproducible workflow for high-throughput pyrolysis gas
-# chromatography–mass spectrometry analysis of soil organic matter".
+# "An integrated workflow for pyrolysis–gas chromatography–mass
+# spectrometry analysis of soil organic matter".
 # Usage, inputs, outputs, and parameters: see README.md.
 # =============================================================================
 

@@ -2,8 +2,8 @@
 # =============================================================================
 # Purpose: Export selected workflow outputs to the user-facing output directory.
 # Associated manuscript:
-# "A reproducible workflow for high-throughput pyrolysis gas
-# chromatography–mass spectrometry analysis of soil organic matter".
+# "An integrated workflow for pyrolysis–gas chromatography–mass
+# spectrometry analysis of soil organic matter".
 # Usage, inputs, outputs, and parameters: see README.md.
 # =============================================================================
 
@@ -56,6 +56,8 @@ def write_readme(out_dir: Path, copied: list[str]) -> None:
             "- `final_compounds.csv`: reviewed final compound table.",
             "- `final_compound_area_matrix.csv`: final compound-by-sample peak-area matrix.",
             "- `final_compound_membership.csv`: mapping from final compounds back to reviewed feature-level rows.",
+            "- `same_name_review_candidates.csv`: nearby same-name candidates and their decisions. See peak_review_evidence.csv for sample-level screening. See peak_area_audit.csv for retained and removed contributions.",
+            "- `tail_review_candidates.csv`: sample-level peak shape flags before frequency filtering.",
             "- `same_name_close_rt_merge_pairs.csv`: feature pairs merged after review.",
             "- `post_review_merge_summary.csv`: counts after manual review and post-review merging.",
             "- `checked_features_kept.csv` / `checked_features_excluded.csv`: reviewed feature-level rows kept or excluded.",
@@ -115,6 +117,11 @@ def main() -> None:
         (run_dir / "07_post_review_merge" / "final_compounds.csv", "final_compounds.csv"),
         (run_dir / "07_post_review_merge" / "final_compound_area_matrix.csv", "final_compound_area_matrix.csv"),
         (run_dir / "07_post_review_merge" / "final_compound_membership.csv", "final_compound_membership.csv"),
+        (run_dir / "07_post_review_merge" / "same_name_review_candidates.csv", "same_name_review_candidates.csv"),
+        (run_dir / "07_post_review_merge" / "peak_review_evidence.csv", "peak_review_evidence.csv"),
+        (run_dir / "07_post_review_merge" / "peak_review_template.csv", "peak_review_template.csv"),
+        (run_dir / "07_post_review_merge" / "peak_review_applied.csv", "peak_review_applied.csv"),
+        (run_dir / "07_post_review_merge" / "peak_area_audit.csv", "peak_area_audit.csv"),
         (run_dir / "07_post_review_merge" / "same_name_close_rt_merge_pairs.csv", "same_name_close_rt_merge_pairs.csv"),
         (run_dir / "07_post_review_merge" / "post_review_merge_summary.csv", "post_review_merge_summary.csv"),
         (run_dir / "07_post_review_merge" / "checked_features_kept.csv", "checked_features_kept.csv"),

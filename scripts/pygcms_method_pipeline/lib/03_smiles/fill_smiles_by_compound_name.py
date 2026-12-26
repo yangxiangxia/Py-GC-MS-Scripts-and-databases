@@ -2,8 +2,8 @@
 # =============================================================================
 # Purpose: Resolve reviewed identities to SMILES, prioritizing InChIKey matches.
 # Associated manuscript:
-# "A reproducible workflow for high-throughput pyrolysis gas
-# chromatography–mass spectrometry analysis of soil organic matter".
+# "An integrated workflow for pyrolysis–gas chromatography–mass
+# spectrometry analysis of soil organic matter".
 # Usage, inputs, outputs, and parameters: see README.md.
 # =============================================================================
 
@@ -456,6 +456,11 @@ def main() -> None:
     n_unmatched = 0
     n_skipped_unidentified = 0
     for row in rows:
+        if row.get("Identification_Status") == "RT-resolved signal, structure unresolved":
+            row[args.smiles_column] = ""
+            row[source_col] = ""
+            row[match_col] = "unresolved_rt_peak"
+            continue
         if is_unidentified_name(row.get(name_col, "")):
             row[args.smiles_column] = ""
             row[source_col] = ""

@@ -1,0 +1,17 @@
+here <- dirname(normalizePath(sub("^--file=","",grep("^--file=",commandArgs(),value=TRUE)[1])))
+source(file.path(here,"../lib/01_preprocessing/tail_review.R"))
+t <- 1:31
+v <- c(rep(0,9),250,530,800,1000,995,980,985,970,900,600,300,rep(0,11))
+a <- c(1,.4,.05)
+z <- cbind(v,v*.4,v*.1)
+evaluate <- function(data,b=a,y=17) tail_shape(data,t,13,y,c(94,66,55),a,b)
+r <- evaluate(z)
+stopifnot(r$review_E,!r$falling_segment, r$decision=="review_keep_both")
+z[,3] <- c(rep(0,11),200,500,300,rep(0,17))
+weak <- evaluate(z,c(1,.4,.08))
+stopifnot(weak$review_E,weak$conflict_mz_08=="55",weak$conflict_mz_10=="")
+stopifnot(!evaluate(z,c(1,.4,.11))$review_E,!evaluate(z,y=14)$evaluable)
+z[15,] <- 10
+stopifnot(!evaluate(z)$shallow, !evaluate(z)$review_E)
+stopifnot(!evaluate(matrix(0,31,3))$review_E)
+message("Tail tests passed")

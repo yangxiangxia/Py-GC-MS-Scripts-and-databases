@@ -3,8 +3,8 @@
 # Purpose: Process CDF chromatograms through sample grouping, peak alignment,
 # and reference-based retention index calculation.
 # Associated manuscript:
-# "A reproducible workflow for high-throughput pyrolysis gas
-# chromatography–mass spectrometry analysis of soil organic matter".
+# "An integrated workflow for pyrolysis–gas chromatography–mass
+# spectrometry analysis of soil organic matter".
 # Usage, inputs, outputs, and parameters: see README.md.
 # =============================================================================
 
@@ -36,6 +36,7 @@ MAX_BLOCK_SIZE="${ALIGNMENT_MAX_BLOCK_SIZE}" \
 TARGET_MAX_TIME_DIST="${ALIGNMENT_TARGET_MAX_TIME_DIST}" \
 USE_EXISTING_PREBLOCK="${ALIGNMENT_USE_EXISTING_PREBLOCK}" \
 USE_EXISTING_BLOCK_FOLDERS="${ALIGNMENT_USE_EXISTING_BLOCK_FOLDERS}" \
+WITHIN_RT_MODE="${ALIGNMENT_WITHIN_RT_MODE}" \
 ALIGN_TIME_DIST="${ALIGNMENT_ALIGN_TIME_DIST}" \
 MIN_PEAK_WIDTH="${MIN_PEAK_WIDTH}" \
 MIN_PEAK_HEIGHT="${MIN_PEAK_HEIGHT}" \
@@ -68,6 +69,8 @@ ALIGNMENT_LATE_ANCHOR_WARN_SEC="${ALIGNMENT_LATE_ANCHOR_WARN_SEC}" \
 ALIGNMENT_LATE_ANCHOR_BLOCK_SEC="${ALIGNMENT_LATE_ANCHOR_BLOCK_SEC}" \
 BLOCKWISE_OUT_DIR="${ALIGNMENT_DIR}" \
 Rscript "${SCRIPT_DIR}/lib/01_preprocessing/00_run_alignment_pipeline.R"
+
+cp "${ALIGNMENT_DIR}/tail_review_candidates.csv" "${MAIN_OUTPUT_DIR}/tail_review_candidates.csv"
 
 selected_mode="$(<"${ALIGNMENT_PREBLOCK_DIR}/alignment_mode.txt")"
 

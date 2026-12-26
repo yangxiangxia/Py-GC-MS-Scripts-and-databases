@@ -2,8 +2,8 @@
 # =============================================================================
 # Purpose: Define configurable paths, dataset settings, and processing parameters.
 # Associated manuscript:
-# "A reproducible workflow for high-throughput pyrolysis gas
-# chromatography–mass spectrometry analysis of soil organic matter".
+# "An integrated workflow for pyrolysis–gas chromatography–mass
+# spectrometry analysis of soil organic matter".
 # Usage, inputs, outputs, and parameters: see README.md.
 # =============================================================================
 
@@ -12,9 +12,36 @@
 _PIPELINE_CONFIG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="${PROJECT_DIR:-$(cd "${_PIPELINE_CONFIG_DIR}/../.." && pwd)}"
 export PROJECT_DIR
-PYTHON_BIN="${PYTHON_BIN:-python3}"
-DATASET_ID="${DATASET_ID:-case2_alignment}"
+if [[ -z "${PYTHON_BIN:-}" ]]; then
+  PYTHON_BIN=python3
+  for _env in "${VIRTUAL_ENV:-}" "${CONDA_PREFIX:-}"; do
+    if [[ -n "$_env" && -x "$_env/bin/python3" ]]; then
+      PYTHON_BIN="$_env/bin/python3"
+      break
+    fi
+  done
+fi
 RUN_ROOT="${RUN_ROOT:-${PROJECT_DIR}/pygcms_method_outputs}"
+
+# No manuscript dataset is implicitly selected. Keep explicit IDs authoritative.
+if [[ -z "${DATASET_ID:-}" ]]; then
+  if [[ -n "${CDF_DIR_OVERRIDE:-}" ]]; then
+    _input_name="$(basename "${CDF_DIR_OVERRIDE}")"
+    DATASET_ID="${_input_name% spectrum}_alignment"
+  elif [[ -n "${DATASET_ID_WAS_EXPLICIT:-}" && -s "${RUN_ROOT}/.last_dataset_id" ]]; then
+    DATASET_ID="$(tr -d '\r\n' < "${RUN_ROOT}/.last_dataset_id")"
+  else
+    _inputs=("${PROJECT_DIR}"/*" spectrum")
+    if [[ "${#_inputs[@]}" == 1 && -d "${_inputs[0]}" ]]; then
+      _input_name="$(basename "${_inputs[0]}")"
+      DATASET_ID="${_input_name% spectrum}_alignment"
+    fi
+  fi
+fi
+if [[ -z "${DATASET_ID:-}" || "${DATASET_ID}" == */* || "${DATASET_ID}" == "." || "${DATASET_ID}" == ".." ]]; then
+  echo "Select DATASET_ID explicitly, or supply a unique CDF input directory." >&2
+  return 1
+fi
 
 SOURCE_DATASET_ID="${SOURCE_DATASET_ID_OVERRIDE:-${DATASET_ID}}"
 SOURCE_DATASET_ID="${SOURCE_DATASET_ID%_alignment}"
@@ -71,7 +98,7 @@ REFERENCE_RI_INTERNAL_STANDARD_RT_FILE="${REFERENCE_RI_INTERNAL_STANDARD_RT_FILE
 REFERENCE_RI_EXPECTED_BLOCK="${REFERENCE_RI_EXPECTED_BLOCK:-}"
 SOM_REFERENCE_FILE="${SOM_REFERENCE_FILE:-${PROJECT_DIR}/SOM_PyGCMS_EI_pipeline_reference_library_v1.0.xlsx}"
 RI_CACHE_DIR="${RI_CACHE_DIR:-${RUN_ROOT}/shared_cache/nist_webbook_db5_ri}"
-RI_SUPPORT_WINDOW="${RI_SUPPORT_WINDOW:-20}"
+RI_SUPPORT_WINDOW="${RI_SUPPORT_WINDOW:-30}"
 RI_WEAK_WINDOW="${RI_WEAK_WINDOW:-50}"
 SPECTRAL_AUTO_THRESHOLD="${SPECTRAL_AUTO_THRESHOLD:-850}"
 ANNOTATION_DECISION_POLICY="${ANNOTATION_DECISION_POLICY:-two_stage_top20_rescue}"
@@ -89,6 +116,8 @@ ALIGNMENT_MODE="${ALIGNMENT_MODE:-auto}"  # auto, single, or blockwise
 ALIGNMENT_SINGLE_BLOCK_THRESHOLD="${ALIGNMENT_SINGLE_BLOCK_THRESHOLD:-25}"
 ALIGNMENT_DIR="${ALIGNMENT_DIR:-${WORK_DIR}/04_alignment}"
 ALIGNMENT_PREBLOCK_DIR="${ALIGNMENT_PREBLOCK_DIR:-${WORK_DIR}/03_alignment_preblock}"
+# Within-group matching. auto, clock, or off (legacy).
+ALIGNMENT_WITHIN_RT_MODE="${ALIGNMENT_WITHIN_RT_MODE:-auto}"
 ALIGNMENT_ALIGN_TIME_DIST="${ALIGNMENT_ALIGN_TIME_DIST:-60}"
 ALIGNMENT_SINGLE_BLOCK_TIME_DIST_SEC="${ALIGNMENT_SINGLE_BLOCK_TIME_DIST_SEC:-60}"
 ALIGNMENT_MIN_BLOCK_SIZE="${ALIGNMENT_MIN_BLOCK_SIZE:-10}"

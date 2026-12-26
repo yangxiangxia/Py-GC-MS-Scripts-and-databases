@@ -2,15 +2,16 @@
 # =============================================================================
 # Purpose: Classify reviewed compounds using explicit structural and name rules.
 # Associated manuscript:
-# "A reproducible workflow for high-throughput pyrolysis gas
-# chromatography–mass spectrometry analysis of soil organic matter".
+# "An integrated workflow for pyrolysis–gas chromatography–mass
+# spectrometry analysis of soil organic matter".
 # Usage, inputs, outputs, and parameters: see README.md.
 # =============================================================================
 
 
 # Inputs prepared by the preceding workflow stages.
 PROJECT_DIR <- Sys.getenv("PROJECT_DIR", unset = getwd())
-DATASET_ID <- Sys.getenv("DATASET_ID", unset = "case2_alignment")
+DATASET_ID <- Sys.getenv("DATASET_ID", unset = "")
+if (!nzchar(DATASET_ID) && !nzchar(Sys.getenv("WORK_DIR"))) stop("Set DATASET_ID before classification.")
 RUN_ROOT <- Sys.getenv("RUN_ROOT", unset = file.path(PROJECT_DIR, "pygcms_method_outputs"))
 WORK_DIR <- Sys.getenv("WORK_DIR", unset = file.path(RUN_ROOT, DATASET_ID, "work_files"))
 

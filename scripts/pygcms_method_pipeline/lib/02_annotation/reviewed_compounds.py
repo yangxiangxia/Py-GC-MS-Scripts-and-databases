@@ -2,8 +2,8 @@
 # =============================================================================
 # Purpose: Finalize reviewed identifications and merge eligible compound rows.
 # Associated manuscript:
-# "A reproducible workflow for high-throughput pyrolysis gas
-# chromatography–mass spectrometry analysis of soil organic matter".
+# "An integrated workflow for pyrolysis–gas chromatography–mass
+# spectrometry analysis of soil organic matter".
 # Usage, inputs, outputs, and parameters: see README.md.
 # Responsibility: Validate review inputs and produce compound tables, areas, and membership.
 # =============================================================================
@@ -99,22 +99,24 @@ def normalize_name(value: str) -> str:
 
 
 def final_inchikey(row: dict[str, object]) -> str:
+    if row.get("parsed_final_identification") == "Unidentified" or "|" in str(row.get("parsed_final_identification", "")):
+        return ""
     confirmed = str(row.get("final_InChIKey", "")).strip()
     if confirmed:
         return confirmed
-    final_name = normalize_name(str(row.get("parsed_final_identification", "")))
+    final_name = str(row.get("parsed_final_identification", "")).strip().casefold()
     for name_col, key_col in (
         ("best_identification", "best_InChIKey"),
         ("library1_identification", "library1_InChIKey"),
         ("library2_identification", "library2_InChIKey"),
     ):
-        if final_name and final_name == normalize_name(str(row.get(name_col, ""))):
+        if final_name and final_name == str(row.get(name_col, "")).strip().casefold():
             return str(row.get(key_col, "")).strip()
     return ""
 
 
 def is_blank_final(value: str) -> bool:
-    return normalize_name(value) in BLANK_FINAL_VALUES
+    return str(value or "").strip().casefold() in BLANK_FINAL_VALUES
 
 
 def is_unknown_final(value: str) -> bool:
@@ -365,18 +367,33 @@ def build_unidentified_groups(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Apply manual review decisions and conservatively merge same-name close-RT compounds.")
+    parser = argparse.ArgumentParser(description="Finalize reviewed rows and flag close retention times for inspection.")
     parser.add_argument("--review", required=True, type=Path)
     parser.add_argument("--area-matrix", required=True, type=Path)
     parser.add_argument("--feature-metadata", type=Path)
     parser.add_argument("--out-dir", required=True, type=Path)
     parser.add_argument("--rt-window-sec", type=float, default=60.0)
+    parser.add_argument("--alignment-dir", type=Path)
+    parser.add_argument("--peak-review", type=Path, help="Explicit decisions based on peak_review_template.csv")
+    parser.add_argument("--post-review-policy", choices=("review", "legacy"), default="review")
     parser.add_argument("--unidentified-cosine", type=float, default=0.90)
     parser.add_argument("--unidentified-max-jaccard", type=float, default=0.10)
     parser.add_argument("--compound-id-prefix", default="CMPD")
     parser.add_argument("--compound-id-digits", type=int, default=5)
     args = parser.parse_args()
 
+    import importlib.util
+
+    def load_helper(stem):
+        spec = importlib.util.spec_from_file_location(stem, Path(__file__).with_name(stem + ".py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    peak_review = load_helper("peak_review")
+    peak_evidence = load_helper("peak_evidence")
+    if not math.isfinite(args.rt_window_sec) or args.rt_window_sec < 0:
+        raise ValueError("The peak review window must be finite and nonnegative")
     review_rows = read_csv(args.review)
     validate_unique_nonblank_ids(
         review_rows,
@@ -385,7 +402,7 @@ def main() -> None:
         "Duplicate reviewed ID values",
     )
     review_columns = list(review_rows[0].keys()) if review_rows else []
-    area_rows = read_csv(args.area_matrix)
+    area_rows = peak_review.checked_areas(args.area_matrix)
     validate_unique_nonblank_ids(
         area_rows,
         "GlobalFeatureID",
@@ -438,12 +455,16 @@ def main() -> None:
             final_name, final_formula = "Unidentified", ""
             source = "unidentified_after_review"
 
+        if row.get("Final_Decision_Source") == "automatic_snapshot":
+            source = "automatic_snapshot" if final_name != "Unidentified" else "pending_review"
+
         feature_found_in = sum(
             fnum(area_by_id[fid].get(sample), 0.0) > 0
             for sample in sample_cols
         )
         feature_total_area = sum(fnum(area_by_id[fid].get(sample, 0)) for sample in sample_cols)
-        name_key = normalize_name(final_name)
+        name_key = (peak_review.label_key(final_name) if args.post_review_policy == "review"
+                    else normalize_name(final_name))
         reported_before = row.get("reported_before") or row.get("Reported_in_SOM_literature", "")
         literature_support_level = row.get("literature_support_level") or row.get("Literature_Support", "")
         if final_name == "Unidentified":
@@ -494,59 +515,95 @@ def main() -> None:
     ]
     for row in identified_rows:
         by_name[str(row["name_key"])].append(row)
-    group_number = 0
-    for rows in by_name.values():
-        rows.sort(key=lambda row: (
-            not math.isfinite(float(row["rt"])),
-            float(row["rt"]),
-            str(row["GlobalFeatureID"]),
-        ))
-        current: list[dict[str, object]] = []
-        for row in rows:
-            row_rt = float(row["rt"])
-            span_sec = (row_rt - float(current[0]["rt"])) * 60.0 if current and math.isfinite(row_rt) else math.inf
-            if current and span_sec > args.rt_window_sec:
+    # Retain each reviewed feature, including unnamed and unresolved groups.
+    # Audit every close same-name pair, including those spanning legacy cluster boundaries.
+    review_pairs = []
+    if args.post_review_policy == "review":
+        grouped = {str(row["GlobalFeatureID"]): [row] for row in kept}
+        for name, rows in by_name.items():
+            if not name:
+                continue
+            ordered = sorted((row for row in rows if math.isfinite(row["rt"])), key=lambda r: r["rt"])
+            for i, left in enumerate(ordered):
+                for right in ordered[i+1:]:
+                    gap = (right["rt"] - left["rt"]) * 60.0
+                    if gap > args.rt_window_sec + 1e-8:
+                        break
+                    first, second = left["GlobalFeatureID"], right["GlobalFeatureID"]
+                    shared = sample_presence(area_by_id[first], sample_cols) & sample_presence(area_by_id[second], sample_cols)
+                    review_pairs.append({
+                        "GlobalFeatureID_1": first, "GlobalFeatureID_2": second,
+                        "final_identification": left["parsed_final_identification"],
+                        "rt_1": left["rt"], "rt_2": right["rt"], "rt_diff_sec": round(gap, 6),
+                        "n_shared": len(shared), "shared_samples": ";".join(sorted(shared)),
+                        "decision": "protected_cooccurrence" if shared else "review_no_merge",
+                    })
+    else:
+        group_number = 0
+        for rows in by_name.values():
+            rows.sort(key=lambda row: (
+                not math.isfinite(float(row["rt"])),
+                float(row["rt"]),
+                str(row["GlobalFeatureID"]),
+            ))
+            current: list[dict[str, object]] = []
+            for row in rows:
+                row_rt = float(row["rt"])
+                span_sec = (row_rt - float(current[0]["rt"])) * 60.0 if current and math.isfinite(row_rt) else math.inf
+                if current and span_sec > args.rt_window_sec:
+                    grouped[f"group_{group_number}"] = current
+                    group_number += 1
+                    current = []
+                for left in current:
+                    rt_diff = abs(row_rt - float(left["rt"])) * 60.0
+                    merge_pairs.append({
+                        "GlobalFeatureID_1": left["GlobalFeatureID"],
+                        "GlobalFeatureID_2": row["GlobalFeatureID"],
+                        "final_identification": left["parsed_final_identification"],
+                        "final_formula_1": left["parsed_final_formula"],
+                        "final_formula_2": row["parsed_final_formula"],
+                        "rt_1": left.get("corrected_RT_min", ""),
+                        "rt_2": row.get("corrected_RT_min", ""),
+                        "rt_diff_sec": round(rt_diff, 6),
+                        "merge_rule": f"same_manual_final_name_total_span_within_{int(args.rt_window_sec)}sec",
+                    })
+                current.append(row)
+            if current:
                 grouped[f"group_{group_number}"] = current
                 group_number += 1
-                current = []
-            for left in current:
-                rt_diff = abs(row_rt - float(left["rt"])) * 60.0
-                merge_pairs.append({
-                    "GlobalFeatureID_1": left["GlobalFeatureID"],
-                    "GlobalFeatureID_2": row["GlobalFeatureID"],
-                    "final_identification": left["parsed_final_identification"],
-                    "final_formula_1": left["parsed_final_formula"],
-                    "final_formula_2": row["parsed_final_formula"],
-                    "rt_1": left.get("corrected_RT_min", ""),
-                    "rt_2": row.get("corrected_RT_min", ""),
-                    "rt_diff_sec": round(rt_diff, 6),
-                    "merge_rule": f"same_manual_final_name_total_span_within_{int(args.rt_window_sec)}sec",
-                })
-            current.append(row)
-        if current:
-            grouped[f"group_{group_number}"] = current
-            group_number += 1
 
-    spectra_by_id = {
-        feature_id: parse_feature_spectrum(row.get("Spectra", ""))
-        for feature_id, row in metadata_by_id.items()
-    }
-    presence_by_id = {
-        feature_id: sample_presence(area_by_id[feature_id], sample_cols)
-        for feature_id in area_by_id
-    }
-    unidentified_groups, unidentified_pairs = build_unidentified_groups(
-        unidentified_rows,
-        spectra_by_id,
-        presence_by_id,
-        args.rt_window_sec,
-        args.unidentified_cosine,
-        args.unidentified_max_jaccard,
+        spectra_by_id = {
+            feature_id: parse_feature_spectrum(row.get("Spectra", ""))
+            for feature_id, row in metadata_by_id.items()
+        }
+        presence_by_id = {
+            feature_id: sample_presence(area_by_id[feature_id], sample_cols)
+            for feature_id in area_by_id
+        }
+        unidentified_groups, unidentified_pairs = build_unidentified_groups(
+            unidentified_rows,
+            spectra_by_id,
+            presence_by_id,
+            args.rt_window_sec,
+            args.unidentified_cosine,
+            args.unidentified_max_jaccard,
+        )
+        for members in unidentified_groups:
+            grouped[f"group_{group_number}"] = members
+            group_number += 1
+        merge_pairs.extend(unidentified_pairs)
+
+    if args.peak_review and args.post_review_policy != "review":
+        raise ValueError("Peak review decisions cannot be used with legacy merging")
+    decisions = read_csv(args.peak_review) if args.peak_review else []
+    if args.peak_review and not decisions:
+        raise ValueError("Empty peak review file")
+    templates, reviewed_merges, audit, chosen = peak_review.apply(
+        review_pairs, grouped, area_by_id, sample_cols, decisions
     )
-    for members in unidentified_groups:
-        grouped[f"group_{group_number}"] = members
-        group_number += 1
-    merge_pairs.extend(unidentified_pairs)
+    merge_pairs.extend(reviewed_merges)
+    screen = peak_evidence.assess(templates, args.alignment_dir)
+    peak_evidence.check_separation(screen, reviewed_merges)
 
     compound_rows: list[dict[str, object]] = []
     compound_area_rows: list[dict[str, object]] = []
@@ -555,7 +612,11 @@ def main() -> None:
         compound_id = f"{args.compound_id_prefix}{idx:0{args.compound_id_digits}d}"
         area_row: dict[str, object] = {"CompoundID": compound_id}
         for sample in sample_cols:
-            area_row[sample] = sum(fnum(area_by_id[str(m["GlobalFeatureID"])].get(sample, 0)) for m in members)
+            source_key = (members[0]["GlobalFeatureID"], sample)
+            if source_key in chosen:
+                area_row[sample] = chosen[source_key]
+            else:
+                area_row[sample] = sum(fnum(area_by_id[str(m["GlobalFeatureID"])].get(sample, 0)) for m in members)
         total_area = sum(fnum(area_row[sample]) for sample in sample_cols)
         found_in = sum(fnum(area_row[sample]) > 0 for sample in sample_cols)
         primary_member = choose_primary_member(members)
@@ -619,14 +680,25 @@ def main() -> None:
         "kept_unidentified_features": n_unidentified,
         "excluded_missing_area_matrix_features": len(excluded),
         "merge_candidate_pairs": len(merge_pairs),
+        "post_review_policy": args.post_review_policy,
+        "review_only_pairs": len(review_pairs) - len(reviewed_merges),
         "final_compounds": len(compound_rows),
         "merged_compound_groups": sum(int(row["n_source_features"]) > 1 for row in compound_rows),
         "rt_window_sec": args.rt_window_sec,
     }]
 
+    write_csv(args.out_dir / "peak_review_evidence.csv", screen, peak_evidence.FIELDS)
+    write_csv(args.out_dir / "peak_review_template.csv", templates, peak_review.FIELDS)
+    write_csv(args.out_dir / "peak_review_applied.csv", decisions, peak_review.FIELDS)
+    write_csv(args.out_dir / "peak_area_audit.csv", audit, peak_review.AUDIT)
     write_csv(args.out_dir / "checked_features_kept.csv", kept)
     write_csv(args.out_dir / "checked_features_excluded.csv", excluded)
-    write_csv(args.out_dir / "same_name_close_rt_merge_pairs.csv", merge_pairs)
+    write_csv(args.out_dir / "same_name_close_rt_merge_pairs.csv", merge_pairs,
+        None if merge_pairs else ["GlobalFeatureID_1", "GlobalFeatureID_2", "merge_rule"])
+    write_csv(args.out_dir / "same_name_review_candidates.csv", review_pairs, [
+        "GlobalFeatureID_1", "GlobalFeatureID_2", "final_identification", "rt_1", "rt_2",
+        "rt_diff_sec", "n_shared", "shared_samples", "decision",
+    ])
     write_csv(args.out_dir / "final_compounds.csv", compound_rows)
     write_csv(args.out_dir / "final_compound_area_matrix.csv", compound_area_rows)
     write_csv(args.out_dir / "final_compound_membership.csv", membership_rows)

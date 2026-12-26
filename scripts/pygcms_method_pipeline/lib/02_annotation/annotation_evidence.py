@@ -2,8 +2,8 @@
 # =============================================================================
 # Purpose: Adjudicate spectral, RI, diagnostic-ion, and reference evidence.
 # Associated manuscript:
-# "A reproducible workflow for high-throughput pyrolysis gas
-# chromatography–mass spectrometry analysis of soil organic matter".
+# "An integrated workflow for pyrolysis–gas chromatography–mass
+# spectrometry analysis of soil organic matter".
 # Usage, inputs, outputs, and parameters: see README.md.
 # Responsibility: Compute candidate evidence and conservative feature-level decisions.
 # =============================================================================
@@ -280,6 +280,18 @@ def build_reference_index(rows: Iterable[dict[str, Any]]) -> dict[str, dict[str,
             key = _normalized_name(name)
             if key:
                 by_name.setdefault(key, []).append(row)
+    # Rank whole profiles without consulting the measured ions. Keep legacy
+    # workbook formats (without stable compound IDs) in their original order.
+    def profile_order(row):
+        base = _number(row.get("Base peak m/z"))
+        ions = parse_reference_ions(row.get("Diagnostic ions m/z"))
+        usable = base is not None and any(mz != base for mz in ions)
+        return (not usable, base is None, -(_number(row.get("# papers")) or 0),
+                _text(row.get("Compound_ID")))
+
+    for matches in by_name.values():
+        if len(matches) > 1 and all(_text(r.get("Compound_ID")) for r in matches):
+            matches.sort(key=profile_order)
     return {"by_cas": by_cas, "by_name": by_name}
 
 
@@ -647,7 +659,17 @@ def attach_reference_evidence(
             effective["CAS"] = identity["resolved_CAS"]
             effective["Name"] = identity.get("resolved_name") or candidate.get("Name")
             effective["Formula"] = identity.get("resolved_formula") or candidate.get("Formula")
-            local = match_reference_candidate(effective, reference_index)
+            resolved = match_reference_candidate(effective, reference_index)
+            # A PubChem synonym can miss a valid original workbook entry.
+            # Retain that hit only for a verified, identical chemical identity.
+            original_key = _text(candidate.get("InChIKey")).upper()
+            verified_original = (
+                local.get("reference_compound") and original_key
+                and original_key == _text(identity.get("resolved_InChIKey")).upper()
+                and identity.get("identity_formula_status") == "matched"
+            )
+            if resolved.get("reference_compound") or not verified_original:
+                local = resolved
             effective_cas = identity["resolved_CAS"]
             if local.get("reference_match_method") == "CAS":
                 local["reference_match_method"] = "resolved_CAS"
@@ -1412,13 +1434,41 @@ def _candidate_delta(row: dict[str, Any]) -> float | None:
     return _number(row.get("abs_delta_RI"))
 
 
-def _meets_best_candidate_rule(row: dict[str, Any]) -> bool:
+def _strong_spectral_ri(row: dict[str, Any]) -> bool:
     delta = _candidate_delta(row)
     return (
         _score(row) >= 950
         and _text(row.get("RI_status")) == "supported"
         and delta is not None
         and delta <= 20
+    )
+
+
+def _structure_block(row: dict[str, Any]) -> str:
+    """Use only unambiguous connectivity evidence, ignoring stereochemical suffixes."""
+    if row.get("identity_formula_status") in {"conflict", "isotope_conflict"}:
+        return ""
+    blocks = {
+        _text(row.get(field)).upper().split("-")[0]
+        for field in ("InChIKey", "resolved_InChIKey") if _text(row.get(field))
+    }
+    if len(blocks) != 1:
+        return ""
+    block = next(iter(blocks))
+    return block if re.fullmatch(r"[A-Z]{14}", block) else ""
+
+
+def _competing_isomer(winner, other):
+    formula = _text(winner.get("Formula") or winner.get("resolved_formula"))
+    if not formula or formula != _text(other.get("Formula") or other.get("resolved_formula")):
+        return False
+    left, right = _structure_block(winner), _structure_block(other)
+    return bool(left and right and left != right and _strong_spectral_ri(other))
+
+
+def _meets_best_candidate_rule(row: dict[str, Any]) -> bool:
+    return (
+        _strong_spectral_ri(row)
         and _has_specific_ion_support(row)
         and _text(row.get("base_peak_status")) != "conflict"
         and _text(row.get("compound_ion_status")) != "conflict"
@@ -1437,6 +1487,22 @@ def _unresolved_group_decision(
 ) -> dict[str, Any]:
     items = _unique_candidates(rows)
     winner = _automatic_best_candidate(items)
+    # A library coverage gap must not break a strong isomer tie. Leave
+    # existing group decisions intact when several candidates have ion support.
+    rivals = []
+    if winner is not None:
+        rivals = [other for other in items if _competing_isomer(winner, other)]
+    if rivals:
+        competition = [winner, *rivals]
+        return {
+            **base,
+            **_group_evidence_payload(competition),
+            "automated_status": "manual_review_isomer_competition",
+            "automatic_identification_eligible": False,
+            "candidate_group": " | ".join(dict.fromkeys(
+                _text(row.get("Name")) for row in competition if _text(row.get("Name"))
+            )),
+        }
     if winner is not None:
         return {
             **base,
@@ -1837,11 +1903,14 @@ def select_two_stage_feature_decision(
         "primary_automated_status": primary.get("automated_status", ""),
         "primary_selected_candidate": primary.get("selected_candidate", ""),
     }
-    if _decision_is_auto_reportable(primary):
+    # A flagged Top5 assignment is a review checkpoint. Rescue must not
+    # override it by selecting a different candidate from the expanded list.
+    isomer_review = primary.get("automated_status") == "manual_review_isomer_competition"
+    if isomer_review or _decision_is_auto_reportable(primary):
         return {
             **primary,
             **primary_audit,
-            "decision_round": "top5_primary",
+            "decision_round": "manual_after_top5" if isomer_review else "top5_primary",
             "rescue_attempted": False,
             "rescue_automated_status": "",
             "rescue_selected_candidate": "",
@@ -1886,7 +1955,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--decision-output", required=True, type=Path)
     parser.add_argument("--cache-dir", required=True, type=Path)
     parser.add_argument("--pubchem-cache-dir", type=Path)
-    parser.add_argument("--support-window", type=float, default=20.0)
+    parser.add_argument("--support-window", type=float, default=30.0)
     parser.add_argument("--weak-window", type=float, default=50.0)
     parser.add_argument("--spectral-auto-threshold", type=float, default=850.0)
     parser.add_argument(

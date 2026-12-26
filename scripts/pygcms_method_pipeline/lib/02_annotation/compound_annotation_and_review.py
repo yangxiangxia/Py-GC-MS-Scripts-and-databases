@@ -2,8 +2,8 @@
 # =============================================================================
 # Purpose: Orchestrate compound annotation, review checkpoints, and final outputs.
 # Associated manuscript:
-# "A reproducible workflow for high-throughput pyrolysis gas
-# chromatography–mass spectrometry analysis of soil organic matter".
+# "An integrated workflow for pyrolysis–gas chromatography–mass
+# spectrometry analysis of soil organic matter".
 # Usage, inputs, outputs, and parameters: see README.md.
 # Responsibility: Coordinate focused annotation modules and shared report/export helpers.
 # =============================================================================
@@ -371,6 +371,8 @@ def _reader_status(status):
         result = "Isomer Group"
     if status == "ambiguous_candidates_manual_review":
         result = "Ambiguous Candidates—Manual Review"
+    if status == "manual_review_isomer_competition":
+        result = "Manual Review—Isomer competition"
     if status == "manual_review_spectral_below_threshold":
         result = "Manual Review—Spectral below threshold"
     if status == "putative_best_candidate_medium_confidence":
@@ -521,12 +523,80 @@ def combine_autoaccepted_and_reviewed(autoaccepted_path, reviewed_path, output_p
         _number_or_none(row.get("RT_min")) or 0,
         _clean(row.get("ID")),
     ))
-    _write_csv_rows(output_path, rows, columns)
+    if output_path is not None:
+        _write_csv_rows(output_path, rows, columns)
     return rows
 
 
-def build_complete_review_checkpoint(autoaccepted_path, manual_review_path, output_path):
-    rows = combine_autoaccepted_and_reviewed(autoaccepted_path, manual_review_path, output_path)
+def _isomer_module():
+    import importlib.util
+    path = Path(__file__).with_name("isomer_resolution.py")
+    spec = importlib.util.spec_from_file_location("isomer_resolution", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _som_pair_index(reference_file):
+    from itertools import combinations
+    from openpyxl import load_workbook
+
+    book = load_workbook(reference_file, read_only=True, data_only=True)
+    pairs = {}
+    try:
+        if "Pipeline_ion_library" not in book.sheetnames:
+            # Older reference workbooks support identification but lack this SOM index.
+            print("SOM suggestions skipped: no Pipeline_ion_library sheet.", file=sys.stderr)
+            return pairs
+        records = book["Pipeline_ion_library"].values
+        headers = next(records)
+        for values in records:
+            entry = dict(zip(headers, values))
+            compound_id = _clean(entry["Compound_ID"])
+            if not compound_id:
+                continue
+            name = _clean(entry["Canonical_name"])
+            bases = set(_RI_RUNNER.parse_reference_ions(entry["Base_mz"]))
+            ions = bases | set(_RI_RUNNER.parse_reference_ions(entry["Diagnostic_ions_mz"]))
+            for pair in combinations(sorted(ions), 2):
+                pairs.setdefault(pair, {})[compound_id] = (name, bases, ions)
+    finally:
+        book.close()
+    return pairs
+
+
+def _add_som_candidates(rows, reference_file, candidate_evidence):
+    """Supplement only the complete CHECK table, including prefilled rows."""
+    pairs = _som_pair_index(reference_file)
+    names = {}
+    hits = _read_csv_rows(candidate_evidence) if isinstance(candidate_evidence, (str, Path)) else candidate_evidence
+    for hit in hits:
+        if "rank" in hit and not 1 <= (_number_or_none(hit["rank"]) or 0) <= 5:
+            continue
+        names.setdefault(hit["GlobalFeatureID"], set()).update(
+            _clean(hit.get(field)).casefold() for field in ("Name", "reference_compound", "resolved_name")
+        )
+    for row in rows:
+        row["SOM_Alternative_Candidate"] = ""
+        top = _RI_RUNNER.parse_top_ions(row["Top_8_Ions"], limit=5)
+        if len(top) < 2:
+            continue
+        # Test uniqueness before filtering on the remaining ions or library names.
+        matches = pairs.get(tuple(sorted(top[:2])), {})
+        if len(matches) != 1:
+            continue
+        name, bases, ions = next(iter(matches.values()))
+        if bases and _number_or_none(row["Base_mz"]) not in bases:
+            continue
+        if not name or not ions.issubset(top) or name.casefold() in names.get(row["ID"], ()):
+            continue
+        row["SOM_Alternative_Candidate"] = f"{name} ({', '.join(map(str, sorted(ions)))})"
+
+
+def build_complete_review_checkpoint(
+    autoaccepted_path, manual_review_path, output_path, *, reference_file, candidate_evidence,
+):
+    rows = combine_autoaccepted_and_reviewed(autoaccepted_path, manual_review_path, None)
     feature_ids = [_clean(row.get("ID")) for row in rows]
     if any(not feature_id for feature_id in feature_ids):
         raise ValueError("Complete review checkpoint contains a blank feature ID")
@@ -534,7 +604,17 @@ def build_complete_review_checkpoint(autoaccepted_path, manual_review_path, outp
         raise ValueError("Complete review checkpoint contains duplicate feature IDs")
     for row in rows:
         row["Review_Notes"] = ""
-    _write_csv_rows(output_path, rows, COMPACT_REVIEW_COLUMNS)
+    hits = _read_csv_rows(candidate_evidence)
+    _add_som_candidates(rows, reference_file, hits)
+    rivals = _isomer_module().competition_from_hits(hits)
+    for row in rows:
+        row["Isomer_Competition"] = " | ".join(
+            hit["Name"] for hit in rivals.get(row["ID"], ())
+        )
+    columns = COMPACT_REVIEW_COLUMNS.copy()
+    columns.insert(columns.index("Alternative_Candidates") + 1, "SOM_Alternative_Candidate")
+    columns.insert(columns.index("SOM_Alternative_Candidate"), "Isomer_Competition")
+    _write_csv_rows(output_path, rows, columns)
     return rows
 
 
@@ -956,6 +1036,8 @@ def run_automatic_annotation():
         review / "annotation_autoaccepted.csv",
         review / "compound_identification_review.csv",
         check,
+        reference_file=os.environ["SOM_REFERENCE_FILE"],
+        candidate_evidence=annotation / "annotation_candidate_evidence.csv",
     )
     _copy_if_exists(check, main_output / "annotation_review_CHECK.csv")
     _copy_if_exists(review / "annotation_autoaccepted.csv", main_output / "annotation_autoaccepted.csv")
@@ -1022,6 +1104,8 @@ def recompute_automatic_annotation_from_cached_hits():
         review / "annotation_autoaccepted.csv",
         review / "compound_identification_review.csv",
         check,
+        reference_file=os.environ["SOM_REFERENCE_FILE"],
+        candidate_evidence=annotation / "annotation_candidate_evidence.csv",
     )
     _copy_if_exists(check, main_output / "annotation_review_CHECK.csv")
     _copy_if_exists(
@@ -1050,22 +1134,43 @@ def finalize_reviewed_annotation():
     audit = work / "06_manual_review" / "annotation_evidence_full.csv"
     if not audit.is_file():
         audit = main_output / "annotation_evidence_full.csv"
-    enriched_review = merge_dir / "review_for_finalization_enriched.csv"
-    prepare_review_for_finalization(
-        reviewed,
-        audit,
-        enriched_review,
-        metadata,
-    )
-    _invoke_runner(_POST_RUNNER, [
-        "--review", enriched_review, "--area-matrix", matrix, "--out-dir", merge_dir,
-        "--feature-metadata", metadata,
-        "--rt-window-sec", os.environ["POST_REVIEW_MERGE_RT_SEC"],
-        "--unidentified-cosine", os.environ["POST_REVIEW_UNIDENTIFIED_COSINE"],
-        "--unidentified-max-jaccard", os.environ["POST_REVIEW_UNIDENTIFIED_MAX_JACCARD"],
-        "--compound-id-prefix", os.environ["COMPOUND_ID_PREFIX"],
-        "--compound-id-digits", os.environ["COMPOUND_ID_DIGITS"],
-    ])
+    # Validate the decisions before replacing any previous enriched input.
+    from tempfile import TemporaryDirectory
+    merge_dir.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=merge_dir) as tmp:
+        enriched_review = Path(tmp) / "review_for_finalization_enriched.csv"
+        prepare_review_for_finalization(
+            reviewed,
+            audit,
+            enriched_review,
+            metadata,
+        )
+        resolve = not os.environ.get("POST_REVIEW_DECISIONS")
+        output = Path(tmp) if resolve else merge_dir
+        _invoke_runner(_POST_RUNNER, [
+            "--review", enriched_review, "--area-matrix", matrix, "--out-dir", output,
+            *(["--post-review-policy", "legacy"] if resolve else []),
+            "--feature-metadata", metadata,
+            "--alignment-dir", os.environ.get("ALIGNMENT_DIR") or work / "04_alignment",
+            *(["--peak-review", os.environ["POST_REVIEW_DECISIONS"]] if os.environ.get("POST_REVIEW_DECISIONS") else []),
+            "--rt-window-sec", os.environ["POST_REVIEW_MERGE_RT_SEC"],
+            "--unidentified-cosine", os.environ["POST_REVIEW_UNIDENTIFIED_COSINE"],
+            "--unidentified-max-jaccard", os.environ["POST_REVIEW_UNIDENTIFIED_MAX_JACCARD"],
+            "--compound-id-prefix", os.environ["COMPOUND_ID_PREFIX"],
+            "--compound-id-digits", os.environ["COMPOUND_ID_DIGITS"],
+        ])
+        if resolve:
+            _isomer_module().resolve_isomers(
+                Path(os.environ.get("ALIGNMENT_DIR") or work / "04_alignment"),
+                work / "05_annotation", output, Path(os.environ["CDF_DIR"]),
+                int(os.environ["FOUNDIN_MIN"]), int(os.environ["PRIMARY_TOP_HITS_PER_LIBRARY"]),
+            )
+            for path in output.glob("*.csv"):
+                if path != enriched_review:
+                    path.replace(merge_dir / path.name)
+            for path in merge_dir.glob("isomer_*.csv"):
+                _copy_if_exists(path, main_output / path.name)
+        enriched_review.replace(merge_dir / enriched_review.name)
     final_feature_table = main_output / "final_feature_identifications_no_merge.csv"
     write_final_feature_identifications_no_merge(
         merge_dir / "checked_features_kept.csv",

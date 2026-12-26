@@ -2,8 +2,8 @@
 # =============================================================================
 # Purpose: Search MoNA and NIST EI libraries against aligned feature spectra.
 # Associated manuscript:
-# "A reproducible workflow for high-throughput pyrolysis gas
-# chromatography–mass spectrometry analysis of soil organic matter".
+# "An integrated workflow for pyrolysis–gas chromatography–mass
+# spectrometry analysis of soil organic matter".
 # Usage, inputs, outputs, and parameters: see README.md.
 # Responsibility: Bind run settings, rank library candidates, and write spectral search tables.
 # =============================================================================
